@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" type="text/css" href="/css/bootstrap.min.css">
+    <link rel="stylesheet" type="text/css" href="/css/style.css?v=20260828">
+    <link rel="stylesheet" type="text/css" href="/css/syntax.css">
+    
+    
+    <title>My Blog | Debugging an ARM64 MicroVM, Part 2: Changing Guest Memory</title>
+
+
+</head><body class="light-theme"><div id="nav-border" class="container">
+    <nav id="nav" class="nav justify-content-center">
+        
+        <a class="nav-link" href="/">
+        
+        
+        <i data-feather="home"></i> 
+        
+        
+        Home
+        </a>
+        
+        <a class="nav-link" href="/tags/">
+        
+        
+        <i data-feather="tag"></i> 
+        
+        
+        Tags
+        </a>
+        
+        <a class="nav-link" href="#" id="toggleDarkModeButton"><i data-feather="sun"></i></a>
+        <span style="padding:5px"><input type="text" id="queryTextField"></span><a class="nav-link" href="#" id="searchButton"><i data-feather="search"></i></a>
+    </nav>
+</div><div id="content" style="margin:20px">
+<h1>Debugging an ARM64 MicroVM, Part 2: Changing Guest Memory</h1>
+
+
+<i data-feather="calendar"></i>
+<time datetime="2026-12-01">Dec 1, 2026</time>
+
+<br><br>
+<article class="post-content">
+<p><a href="/posts/arm64-debugging/">Part 1</a> described how Hyperlight stops an ARM64 guest, presents its registers, and resumes execution under GDB&rsquo;s control.</p>
+<p>That is enough for register inspection and hardware stepping. A software breakpoint requires something more: the debugger must replace a guest instruction with <code>BRK</code>, then later restore the original bytes.</p>
+<p>Two boundaries make that operation less direct than it sounds. The address belongs to the guest rather than the host, and ARM64 instruction fetch may continue using a cached instruction after memory has changed. This post explains how Hyperlight crosses both boundaries while preserving the stopped guest context.</p>
+<h1 id="an-address-belongs-to-an-address-space">An address belongs to an address space</h1>
+<p>Reading guest memory is also more than copying from a pointer.</p>
+<p>There are three addresses to keep separate:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Guest virtual address
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">   guest translation
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">Guest physical address
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">   sandbox memory mapping
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">Host virtual address
+</span></span></code></pre></div><p>The address GDB asks about belongs to the guest. Hyperlight translates it through the backend, then accesses the corresponding host-backed memory.</p>
+<p>The <a href="https://github.com/hyperlight-dev/hyperlight/blob/cfaca4a9391cd844b0b3bec8b7bdaa3ef572e039/src/hyperlight_host/src/hypervisor/hyperlight_vm/debug.rs">memory-access loop</a> repeats translation at guest page boundaries. Adjacent guest virtual pages can refer to unrelated physical pages.</p>
+<p>For example, consider a 32-byte read starting 16 bytes before the end of a 4 KiB guest page. Hyperlight must translate and read the first 16 bytes, then translate the next guest page before reading the remaining 16 bytes.</p>
+<p>Translating the first address and copying all 32 bytes assumes physical contiguity that the guest never promised.</p>
+<p>The relevant boundary is the guest&rsquo;s page size. A host using larger pages does not make the guest&rsquo;s 4 KiB translations any larger. This is the kind of mistake that can remain invisible on one machine and appear immediately on another.</p>
+<h1 id="the-instruction-is-in-memory-will-the-cpu-execute-it">The instruction is in memory. Will the CPU execute it?</h1>
+<p>A software breakpoint changes code through the host&rsquo;s memory mapping.</p>
+<p>Reading that memory back can show the correct <code>BRK</code> bytes while the guest processor still has the original instruction in its instruction cache. Correct memory contents do not, by themselves, prove that instruction fetch will observe the patch.</p>
+<p>The <a href="https://github.com/hyperlight-dev/hyperlight/blob/0376c2edb8a5d534cdaaca904b88b6b73868ad33/src/hyperlight_host/src/hypervisor/virtual_machine/whp/aarch64.rs">Windows ARM64 WHP backend</a> handles this with a small cache-synchronization program in a reserved guest physical page.</p>
+<p>Its essential sequence is:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-asm" data-lang="asm"><span class="line"><span class="cl"><span class="nf">dsb</span> <span class="no">ish</span>       <span class="c1">// Finish earlier memory writes before changing the cache.
+</span></span></span><span class="line"><span class="cl"><span class="c1"></span><span class="nf">ic</span> <span class="no">iallu</span>      <span class="c1">// Invalidate this processor&#39;s entire instruction cache.
+</span></span></span><span class="line"><span class="cl"><span class="c1"></span><span class="nf">dsb</span> <span class="no">ish</span>       <span class="c1">// Wait until the cache invalidation has completed.
+</span></span></span><span class="line"><span class="cl"><span class="c1"></span><span class="nf">isb</span>           <span class="c1">// Discard prefetched instructions and fetch them again.
+</span></span></span><span class="line"><span class="cl"><span class="c1"></span><span class="nf">hvc</span> <span class="c1">#0x4858   // Return control to the host through a reserved hypercall.
+</span></span></span></code></pre></div><p>The first data-synchronization barrier ensures that the debugger&rsquo;s patched
+instruction has reached memory before the cache is invalidated. <code>IC IALLU</code>
+removes the processor&rsquo;s cached instruction copies. The second barrier waits
+for that invalidation to finish, and <code>ISB</code> flushes the instruction pipeline so
+later execution fetches the new bytes. The final hypercall tells the host that
+the maintenance program has completed.</p>
+<p>The host saves the affected processor state, temporarily disables address translation and single-step, and runs this program at the reserved physical address. It checks that execution ended at the expected hypercall, then restores the saved state.</p>
+<p>This is why the cache page exists. It lets the virtual processor perform the guest-side cache maintenance needed after a debugger write.</p>
+<p>The page is readable and executable by the guest, but not writable. Hyperlight also rejects sandbox mappings that overlap it. If guest code could replace the trampoline, the host could not rely on the program it is about to execute.</p>
+<p>The debugger should still present the same stopped guest context after this maintenance. The extra execution is an implementation detail of making the memory write take effect.</p>
+<h1 id="debugging-a-snapshot">Debugging a snapshot</h1>
+<p>Snapshots make an attractive debugging workflow:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Load a known snapshot
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">Debug a particular execution
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">Discard the sandbox
+</span></span></code></pre></div><p>This is supported. The original snapshot remains available for another attempt.</p>
+<p>Creating a snapshot from a debug-configured sandbox is a different operation. A debugger can modify registers and memory in ways that ordinary guest execution would never produce. Such state may violate assumptions needed by later calls or restores.</p>
+<p>The <a href="https://github.com/hyperlight-dev/hyperlight/blob/0376c2edb8a5d534cdaaca904b88b6b73868ad33/docs/how-to-debug-a-hyperlight-guest.md#expected-behavior">snapshot policy</a> is to reject snapshot creation for debug-configured sandboxes on both x86_64 and ARM64.</p>
+<p>The restriction remains after GDB detaches. Detaching ends debugger control, but it does not undo arbitrary register and memory edits. It is not a certificate that the guest is in a valid state.</p>
+<p>Restoring an existing snapshot is supported. In a ready sandbox, software breakpoints must be removed first because their bookkeeping refers to the current memory contents. Recovery of a poisoned sandbox discards that bookkeeping before restoring clean snapshot memory.</p>
+<p>Similarly, a crash stop permits inspection, but rejects writes, stepping, and continuation. The debugger can help explain the failure without treating the crashed guest as safe to resume.</p>
+<h1 id="testing-the-whole-path">Testing the whole path</h1>
+<p>A unit test can verify the bytes used for <code>BRK</code>. It cannot establish that the processor executes those bytes, that the hypervisor reports the event, or that GDB interprets the returned context correctly.</p>
+<p>The native tests exercise those boundaries. They cover real breakpoint execution, stepping, register preservation, and recovery. Separate tests use an actual GDB client to exercise the protocol and guest execution together.</p>
+<p>Native ARM64 GDB tests have passed on KVM, WHP, and MSHV. The shared recovery tests also cover the initial stop for an initialized snapshot, restore restrictions, and debugger detach.</p>
+<h1 id="conclusion">Conclusion</h1>
+<p>A debugger write is complete only when the virtual processor will observe it. Reaching that point requires translating the guest address at every page boundary, modifying the host-backed memory, and synchronizing the guest instruction cache without changing the state GDB is inspecting.</p>
+<p>The cache trampoline is extra guest execution performed to preserve the debugger&rsquo;s abstraction. GDB still sees one stopped machine. Hyperlight and the backend do the hidden work required to make that view true.</p>
+
+</article>
+
+        </div><p class="footer text-center">Copyright (c) 2026 Andrew Au</p><script src="https://code.jquery.com/jquery-3.6.3.min.js" integrity="sha256-pvPw+upLPUjgMXY0G+8O0xUf+/Im1MZjXxxgOcBQBXU=" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true });</script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/google/code-prettify@master/loader/prettify.js"></script>
+<script src="/js/feather.min.js"></script>
+<script src="/index.js"></script>
+<script>
+
+  function getCookie(cname) {
+    let name = cname + "=";
+    let ca = document.cookie.split(';');
+    for (let i = 0; i < ca.length; i++) {
+      let c = ca[i];
+      while (c.charAt(0) == ' ') {
+        c = c.substring(1);
+      }
+      if (c.indexOf(name) == 0) {
+        return c.substring(name.length, c.length);
+      }
+    }
+    return "";
+  }
+
+  function setCookie(cname, cvalue, exdays) {
+    const d = new Date();
+    d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+    let expires = "expires=" + d.toUTCString();
+    document.cookie = cname + "=" + cvalue + ";" + expires + ";path=/";
+  }
+
+  function ensureIcon() {
+    if (document.body.classList.contains("dark-theme")) {
+      toggleDarkModeButton.innerHTML = '<i data-feather="sun"></i>';
+    } else {
+      toggleDarkModeButton.innerHTML = '<i data-feather="moon"></i>';
+    }
+    feather.replace();
+  }
+  function saveCookie() {
+    if (document.body.classList.contains("dark-theme")) {
+      setCookie("darkMode", "true", 365);
+    } else {
+      setCookie("darkMode", "false", 365);
+    }
+  }
+
+  function load(pre) {
+    link = pre.getAttribute("data-code-link");
+    const xhr = new XMLHttpRequest();
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        pre.className = "prettyprint";
+        pre.textContent = xhr.responseText;
+      }
+      prettyPrint();
+    };
+    xhr.open('GET', link);
+    xhr.send();
+  }
+
+  function levenshteinDistance(left, right) {
+    var previous = Array.from(
+      { length: right.length + 1 },
+      (_, index) => index
+    );
+
+    for (var leftIndex = 0; leftIndex < left.length; leftIndex++) {
+      var current = [leftIndex + 1];
+
+      for (var rightIndex = 0; rightIndex < right.length; rightIndex++) {
+        var replacementCost = left[leftIndex] === right[rightIndex] ? 0 : 1;
+        current.push(Math.min(
+          current[rightIndex] + 1,
+          previous[rightIndex + 1] + 1,
+          previous[rightIndex] + replacementCost
+        ));
+      }
+
+      previous = current;
+    }
+
+    return previous[right.length];
+  }
+
+  class BkTreeNode {
+    constructor(word) {
+      this.word = word;
+      this.children = new Map();
+    }
+  }
+
+  class BkTree {
+    constructor(words) {
+      this.root = null;
+
+      for (const word of words) {
+        this.insert(word);
+      }
+    }
+
+    insert(word) {
+      if (this.root === null) {
+        this.root = new BkTreeNode(word);
+        return;
+      }
+
+      var current = this.root;
+
+      while (true) {
+        var distance = levenshteinDistance(word, current.word);
+        var child = current.children.get(distance);
+
+        if (child === undefined) {
+          current.children.set(distance, new BkTreeNode(word));
+          return;
+        }
+
+        current = child;
+      }
+    }
+
+    query(word, maximumDistance) {
+      if (this.root === null) {
+        return [];
+      }
+
+      var results = [];
+      var pending = [this.root];
+
+      while (pending.length > 0) {
+        var node = pending.pop();
+        var distance = levenshteinDistance(word, node.word);
+
+        if (distance <= maximumDistance) {
+          results.push({ word: node.word, distance: distance });
+        }
+
+        var minimumChildDistance = distance - maximumDistance;
+        var maximumChildDistance = distance + maximumDistance;
+
+        for (const [childDistance, child] of node.children) {
+          if (
+            minimumChildDistance <= childDistance &&
+            childDistance <= maximumChildDistance
+          ) {
+            pending.push(child);
+          }
+        }
+      }
+
+      return results;
+    }
+  }
+
+  var correctionTree = null;
+
+  function correctQueryTerm(term) {
+    if (Object.prototype.hasOwnProperty.call(index.Terms, term)) {
+      return term;
+    }
+
+    if (correctionTree === null) {
+      correctionTree = new BkTree(Object.keys(index.Terms));
+    }
+
+    for (const maximumDistance of [1, 2]) {
+      var corrections = correctionTree.query(term, maximumDistance);
+
+      if (corrections.length > 0) {
+        corrections.sort((left, right) =>
+          left.distance - right.distance ||
+          index.Terms[right.word].length - index.Terms[left.word].length ||
+          left.word.localeCompare(right.word)
+        );
+        return corrections[0].word;
+      }
+    }
+
+    return null;
+  }
+
+  function onSearchButtonClicked(e) {
+    e.preventDefault();
+    const query = $("#queryTextField").val().trim();
+    const terms = query.toLowerCase().match(/\p{L}+/gu) || [];
+    const queryTermFrequencies = Object.create(null);
+    const correctedTerms = [];
+    const droppedTerms = [];
+
+    for (const term of terms) {
+      const correctedTerm = correctQueryTerm(term);
+
+      if (correctedTerm === null) {
+        droppedTerms.push(term);
+        continue;
+      }
+
+      if (correctedTerm !== term) {
+        correctedTerms.push({ original: term, corrected: correctedTerm });
+      }
+
+      queryTermFrequencies[correctedTerm] =
+        (queryTermFrequencies[correctedTerm] || 0) + 1;
+    }
+
+    const documentNumerators = Object.create(null);
+    let queryLengthSquared = 0;
+
+    for (const [term, queryFrequency] of Object.entries(queryTermFrequencies)) {
+      if (!Object.prototype.hasOwnProperty.call(index.Terms, term)) {
+        continue;
+      }
+
+      queryLengthSquared += queryFrequency * queryFrequency;
+      const postings = index.Terms[term];
+
+      for (let postingIndex = 0; postingIndex < postings.length; postingIndex += 2) {
+        const documentId = postings[postingIndex];
+        const documentFrequency = postings[postingIndex + 1];
+        const contribution = documentFrequency * queryFrequency;
+
+        if (Object.prototype.hasOwnProperty.call(documentNumerators, documentId)) {
+          documentNumerators[documentId] += contribution;
+        } else {
+          documentNumerators[documentId] = contribution;
+        }
+      }
+    }
+
+    const queryLength = Math.sqrt(queryLengthSquared);
+    const results = Object.entries(documentNumerators)
+      .map(([documentId, numerator]) => {
+        const documentLength = Math.sqrt(index.DocumentLength[documentId]);
+        return {
+          documentId,
+          score: numerator / documentLength / queryLength
+        };
+      })
+      .sort((left, right) =>
+        right.score - left.score ||
+        index.Titles[left.documentId].localeCompare(index.Titles[right.documentId])
+      );
+
+    $("#content").empty();
+
+    if (correctedTerms.length > 0) {
+      $("#content").append($("<p>").text(
+        "Corrected: " + correctedTerms
+          .map(term => `${term.original} → ${term.corrected}`)
+          .join(", ")
+      ));
+    }
+
+    if (droppedTerms.length > 0) {
+      $("#content").append($("<p>").text(
+        "Ignored unknown terms: " + droppedTerms.join(", ")
+      ));
+    }
+
+    if (results.length === 0) {
+      $("#content").append($("<p>").text("No matching posts found."));
+      return;
+    }
+
+    for (const result of results) {
+      const documentId = result.documentId;
+      $("#content").append($('<a>', {
+        href: index.Documents[documentId].replace("../../content","").replace(".md",""),
+        text: index.Titles[documentId]
+      }));
+      $("#content").append($('<br>'));
+    }
+  }
+
+  $(document).ready(function () {
+    var darkMode = getCookie("darkMode");
+    if (darkMode == "true") {
+      document.body.classList.add("dark-theme");
+      document.body.classList.remove("light-theme");
+    }
+    ensureIcon();
+
+    $("#toggleDarkModeButton").click(function (e) {
+      e.preventDefault();
+      document.body.classList.toggle("dark-theme");
+      document.body.classList.toggle("light-theme");
+      saveCookie();
+      ensureIcon();
+    });
+
+    $("#searchButton").click(onSearchButtonClicked);
+    $("#queryTextField").keydown(function (e) {
+      if (e.key === "Enter") {
+        onSearchButtonClicked(e);
+      }
+    });
+
+    var pres = document.getElementsByTagName("pre");
+    for (var i = 0; i < pres.length; ++i) {
+      var pre = pres[i];
+      if (pre.classList.contains("pretty-github-code")) {
+        load(pre);
+      }
+    }
+  });
+
+  $(window).on("load", function () {
+    $("body").show();
+  });
+</script></body>
+</html>

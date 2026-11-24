@@ -6,8 +6,29 @@
     <description>Recent content on My Blog</description>
     <generator>Hugo -- gohugo.io</generator>
     <language>en-us</language>
-    <lastBuildDate>Fri, 20 Nov 2026 10:17:10 -0800</lastBuildDate>
+    <lastBuildDate>Tue, 01 Dec 2026 09:27:00 -0800</lastBuildDate>
     <atom:link href="https://cshung.github.io/index.xml" rel="self" type="application/rss+xml" />
+    <item>
+      <title>Debugging an ARM64 MicroVM, Part 2: Changing Guest Memory</title>
+      <link>https://cshung.github.io/posts/arm64-debugging-memory/</link>
+      <pubDate>Tue, 01 Dec 2026 09:27:00 -0800</pubDate>
+      <guid>https://cshung.github.io/posts/arm64-debugging-memory/</guid>
+      <description>Part 1 described how Hyperlight stops an ARM64 guest, presents its registers, and resumes execution under GDB&amp;rsquo;s control.&#xA;That is enough for register inspection and hardware stepping. A software breakpoint requires something more: the debugger must replace a guest instruction with BRK, then later restore the original bytes.&#xA;Two boundaries make that operation less direct than it sounds. The address belongs to the guest rather than the host, and ARM64 instruction fetch may continue using a cached instruction after memory has changed.</description>
+    </item>
+    <item>
+      <title>Debugging an ARM64 MicroVM, Part 1: Stopping the Guest</title>
+      <link>https://cshung.github.io/posts/arm64-debugging/</link>
+      <pubDate>Mon, 30 Nov 2026 14:15:50 -0800</pubDate>
+      <guid>https://cshung.github.io/posts/arm64-debugging/</guid>
+      <description>Suppose a function running inside a microVM returns the wrong result. We have its source code and debug symbols. We would like to set a breakpoint, inspect its variables, and step through the function.&#xA;The familiar tools are available. The question is how to connect them.&#xA;Attaching a debugger to the host application shows the code that enters the virtual processor. The guest instructions execute in a different address space, with a different set of registers.</description>
+    </item>
+    <item>
+      <title>Hyperlight on ARM64: A VM for a Function Call</title>
+      <link>https://cshung.github.io/posts/hyperlight-arm64/</link>
+      <pubDate>Mon, 23 Nov 2026 09:39:00 -0800</pubDate>
+      <guid>https://cshung.github.io/posts/hyperlight-arm64/</guid>
+      <description>Loading a native plugin gives it access to the application&amp;rsquo;s process. A bad pointer can corrupt application memory. A malicious plugin can use the application&amp;rsquo;s permissions.&#xA;Hyperlight offers another arrangement: run the code inside a small virtual machine and call its functions across that boundary.&#xA;My contributions add ARM64 backends for Windows Hypervisor Platform (WHP) and the Linux Microsoft Hypervisor interface (MSHV). To understand what these backends provide, it helps to start with what belongs inside the VM.</description>
+    </item>
     <item>
       <title>Reducing Regex GC Overhead</title>
       <link>https://cshung.github.io/posts/reducing-regex-gc-overhead/</link>

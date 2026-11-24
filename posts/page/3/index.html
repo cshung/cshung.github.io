@@ -38,6 +38,47 @@
 <h1>Posts</h1>
 
 <p>
+    <h3><a class="title" href="/posts/fake-interior-pointer/">Fake Interior Pointer</a></h3>
+    
+
+<i data-feather="calendar"></i>
+<time datetime="2021-09-10">Sep 10, 2021</time>
+
+    <a class="summary" href="/posts/fake-interior-pointer/">
+        <p>GC reporting basics When CoreCLR performs a garbage collection, the GC asks the VM where the roots are. The runtime will report to the GC the pointers to the pointers of the objects. This process is called GC reporting.
+Suppose we have a pointer on the stack pointing to an object on the GC heap, it will look like this:
+Stack: Heap 0x00001000: .......... 0x00F00000: ..........: .......... ..........: .......... ..........: .</p>
+    </a>
+</p>
+
+<p>
+    <h3><a class="title" href="/posts/false-memory-leak/">False Memory Leak</a></h3>
+    
+
+<i data-feather="calendar"></i>
+<time datetime="2021-08-13">Aug 13, 2021</time>
+
+    <a class="summary" href="/posts/false-memory-leak/">
+        <p>I am writing this post to share a memory leak investigation which turns out to be a false positive (i.e. we are not having a managed memory leak). This goal of this document is to share the analysis method so that it could be applied to similar situations.
+Highlights Before I go into the details, here is a one line summary of the conclusion. This case is NOT a managed memory leak, but because a compiler generated temp is considered a reference and therefore the garbage collector cannot eliminate it.</p>
+    </a>
+</p>
+
+<p>
+    <h3><a class="title" href="/posts/memory-corruption-2/">Memory Corruption (2)</a></h3>
+    
+
+<i data-feather="calendar"></i>
+<time datetime="2021-07-02">Jul 2, 2021</time>
+
+    <a class="summary" href="/posts/memory-corruption-2/">
+        <p>Another memory corruption bug In this post, we will talk about another memory corruption bug I found and fix. Check out my previous post for more context and examples.
+The symptom We are hitting an access violation at this location:
+inline size_t my_get_size (Object* ob) { MethodTable* mT = header(ob)-&gt;GetMethodTable(); return (mT-&gt;GetBaseSize() + (mT-&gt;HasComponentSize() ? ((size_t)((CObjectHeader*)ob)-&gt;GetNumComponents() * mT-&gt;RawGetComponentSize()) : 0)); } When the access violation happens, mT is a nullptr and therefore it cannot be dereferenced.</p>
+    </a>
+</p>
+
+<p>
     <h3><a class="title" href="/posts/memory-corruption-1/">Memory Corruption (1)</a></h3>
     
 
@@ -126,52 +167,6 @@ To use the notebook to get to the data frame, we need to run the first cell (as 
         <p>Benchmark design Armed with the knowledge about how the allocation ratios works in the previous post. Now we can design our benchmarks. My goal is to produce a pair of benchmarks so that I can compare pinning objects by using the old pinned handle, or by the new pinned object heap.
 In the pinned handle case, we can have a general design like this:
 Out of 1,000 objects in the SOH, \( a \) of them survives and \( b \) of them are pinned.</p>
-    </a>
-</p>
-
-<p>
-    <h3><a class="title" href="/posts/poh-tuning-3/">POH Tuning (Part 3 - Other statistical properties)</a></h3>
-    
-
-<i data-feather="calendar"></i>
-<time datetime="2021-03-01">Mar 1, 2021</time>
-
-    <a class="summary" href="/posts/poh-tuning-3/">
-        <p>In the last post, we discussed what the benchmark does and how the weights are computed. In this post, we will talk about some other interesting statistical properties. The lesson learned here is that we know how objects behave in the benchmark, and we can use this to judge whether or not the benchmark actually matches with real-life use cases.
-Object lifetime In this previous post, we know about an object&rsquo;s life cycle.</p>
-    </a>
-</p>
-
-<p>
-    <h3><a class="title" href="/posts/poh-tuning-2/">POH Tuning (Part 2 - What am I running?)</a></h3>
-    
-
-<i data-feather="calendar"></i>
-<time datetime="2021-03-01">Mar 1, 2021</time>
-
-    <a class="summary" href="/posts/poh-tuning-2/">
-        <p>In the last post, we talk about the event tracing infrastructure, it allows us to measure the metrics we wanted to study when we run the program. But what program do we want to run? The program that we will run is called a benchmark. In this post, I will look into the details of the benchmark program.
-Overview The program that we will run is called GCPerfSim. As its name suggests, it simulates workload for the GC to understand its performance.</p>
-    </a>
-</p>
-
-<p>
-    <h3><a class="title" href="/posts/rosalind-ordering-strings-of-varying-length-lexicographically/">Rosalind - Ordering Strings of Varying Length Lexicographically</a></h3>
-    
-
-<i data-feather="calendar"></i>
-<time datetime="2021-02-14">Feb 14, 2021</time>
-
-<i data-feather="tag"></i>
-
-
-<a class="btn btn-sm btn-outline-dark tag-btn" href="https://cshung.github.io/tags/rosalind">rosalind</a>
-
-
-    <a class="summary" href="/posts/rosalind-ordering-strings-of-varying-length-lexicographically/">
-        <p>Problem:
-Please find the problem here. Solution:
-I wanted to implement a solution that is analogous to an odometer. The key thing that we wanted to understand is how we can advance from the current word to the next one. Suppose we have the next function, then we can just repeatedly use that function to produce the next one. The next function would probably not work on the last element, so that will naturally provide us with a stopping condition as well.</p>
     </a>
 </p>
 

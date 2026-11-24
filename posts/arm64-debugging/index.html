@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" type="text/css" href="/css/bootstrap.min.css">
+    <link rel="stylesheet" type="text/css" href="/css/style.css?v=20260828">
+    <link rel="stylesheet" type="text/css" href="/css/syntax.css">
+    
+    
+    <title>My Blog | Debugging an ARM64 MicroVM, Part 1: Stopping the Guest</title>
+
+
+</head><body class="light-theme"><div id="nav-border" class="container">
+    <nav id="nav" class="nav justify-content-center">
+        
+        <a class="nav-link" href="/">
+        
+        
+        <i data-feather="home"></i> 
+        
+        
+        Home
+        </a>
+        
+        <a class="nav-link" href="/tags/">
+        
+        
+        <i data-feather="tag"></i> 
+        
+        
+        Tags
+        </a>
+        
+        <a class="nav-link" href="#" id="toggleDarkModeButton"><i data-feather="sun"></i></a>
+        <span style="padding:5px"><input type="text" id="queryTextField"></span><a class="nav-link" href="#" id="searchButton"><i data-feather="search"></i></a>
+    </nav>
+</div><div id="content" style="margin:20px">
+<h1>Debugging an ARM64 MicroVM, Part 1: Stopping the Guest</h1>
+
+
+<i data-feather="calendar"></i>
+<time datetime="2026-11-30">Nov 30, 2026</time>
+
+<br><br>
+<article class="post-content">
+<p>Suppose a function running inside a microVM returns the wrong result. We have its source code and debug symbols. We would like to set a breakpoint, inspect its variables, and step through the function.</p>
+<p>The familiar tools are available. The question is how to connect them.</p>
+<p>Attaching a debugger to the host application shows the code that enters the virtual processor. The guest instructions execute in a different address space, with a different set of registers. We need a way to ask questions about that execution.</p>
+<p>I have been adding ARM64 debugging support to <a href="https://github.com/hyperlight-dev/hyperlight">Hyperlight</a>. This first post explains where the debugging endpoint lives, how debugger requests reach the virtual processor, and how an ARM64 exception becomes a stop that GDB can understand.</p>
+<h1 id="where-does-the-debugger-live">Where does the debugger live?</h1>
+<p>Hyperlight runs guest code in a small virtual machine embedded in a host application. The guest has a runtime, but it does not need a full operating system.</p>
+<p>That makes the usual remote debugging arrangement inconvenient. There is no guest shell in which to start <code>gdbserver</code>, and no guest network stack is required.</p>
+<p>The debugging endpoint lives in the host.</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">GDB, with the guest&#39;s executable and symbols
+</span></span><span class="line"><span class="cl">                  |
+</span></span><span class="line"><span class="cl">          GDB remote protocol
+</span></span><span class="line"><span class="cl">                  |
+</span></span><span class="line"><span class="cl">       Hyperlight in the host process
+</span></span><span class="line"><span class="cl">                  |
+</span></span><span class="line"><span class="cl">           Hypervisor backend
+</span></span><span class="line"><span class="cl">                  |
+</span></span><span class="line"><span class="cl">              Guest vCPU
+</span></span></code></pre></div><p>GDB uses the executable&rsquo;s debug information to associate machine addresses with functions, source lines, and variables. Hyperlight provides the lower-level operations: read registers, read memory, install breakpoints, and control execution.</p>
+<p>This distinction is useful. Hyperlight does not need to understand a Rust local variable. It needs to give GDB the register values and memory bytes from which GDB can reconstruct that variable.</p>
+<p>The host uses the <a href="https://github.com/daniel5151/gdbstub"><code>gdbstub</code></a> crate for the remote protocol. The ARM64 work supplies the architecture and backend operations behind it.</p>
+<h1 id="two-threads-one-virtual-processor">Two threads, one virtual processor</h1>
+<p>There are two different conversations happening.</p>
+<p>One is between GDB and the host over a socket. The other is between the host and the hypervisor that runs the guest.</p>
+<p>Hyperlight gives the protocol its own thread. That thread translates incoming packets into internal requests. The sandbox thread owns guest execution and services those requests while the vCPU is stopped.</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">GDB             Protocol thread          Sandbox thread
+</span></span><span class="line"><span class="cl"> |                     |                        |
+</span></span><span class="line"><span class="cl"> | read registers      |                        |
+</span></span><span class="line"><span class="cl"> |--------------------&gt;| ReadRegisters          |
+</span></span><span class="line"><span class="cl"> |                     |-----------------------&gt;|
+</span></span><span class="line"><span class="cl"> |                     |       register values  |
+</span></span><span class="line"><span class="cl"> |                     |&lt;-----------------------|
+</span></span><span class="line"><span class="cl"> | register packet     |                        |
+</span></span><span class="line"><span class="cl"> |&lt;--------------------|                        |
+</span></span></code></pre></div><p>For <code>continue</code>, the sandbox thread acknowledges the request and enters the guest. When execution stops, it sends a stop notification back through the same arrangement.</p>
+<p>The socket thread does not independently modify registers while the sandbox thread is running the vCPU. The boundary between the two threads gives debugger commands a well-defined place in the execution loop.</p>
+<h1 id="the-first-stop">The first stop</h1>
+<p>There is a small but important question before any breakpoint works: where should the guest be when GDB attaches?</p>
+<p>For a fresh guest, the useful answer is before its first instruction. Hyperlight prepares the guest registers, then reports an initial stop before entering the vCPU.</p>
+<p>Loading an initialized snapshot is different. Guest initialization has already happened, so there is no initialization entry to stop at. The initial stop belongs at the first dispatcher entry.</p>
+<p>Both cases use a pending flag consumed at the start of the common run path. The stop happens once, after the appropriate registers are prepared.</p>
+<p>This matters because an initial stop is a promise about state. Reporting it before preparing the registers gives GDB the wrong starting point. Reporting it on every host-to-guest call interrupts an otherwise normal debugging session.</p>
+<h1 id="following-a-breakpoint">Following a breakpoint</h1>
+<p>Consider a software breakpoint.</p>
+<p>ARM64 instructions are four bytes long. Hyperlight saves the instruction at the breakpoint address and replaces it with a four-byte <code>BRK</code> instruction.</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Before:  original instruction
+</span></span><span class="line"><span class="cl">After:   brk #0
+</span></span></code></pre></div><p>GDB then asks the guest to continue.</p>
+<p>The processor executes guest instructions directly. When it reaches <code>BRK</code>, it raises a debug exception. The host must turn that event into a stop notification that GDB understands.</p>
+<p>The route depends on the backend, Hyperlight&rsquo;s adapter to the host virtualization API. WHP stands for Windows Hypervisor Platform. The Linux MSHV driver provides access to Microsoft Hyper-V.</p>
+<table>
+<thead>
+<tr>
+<th>Backend</th>
+<th>How the debug stop reaches Hyperlight</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Linux KVM</td>
+<td>KVM reports a debug VM exit.</td>
+</tr>
+<tr>
+<td>Windows WHP</td>
+<td>A guest exception vector forwards the event through a hypercall.</td>
+</tr>
+<tr>
+<td>Linux MSHV</td>
+<td>A guest exception vector forwards the event through a Hyper-V hypercall intercept.</td>
+</tr>
+</tbody>
+</table>
+<p>KVM exposes the debug event directly. The Hyper-V-backed implementations use a small amount of guest exception-handling code to make the event visible to the host. The guest runtime supplies an exception vector table, which tells the processor where these handlers live.</p>
+<p>A hypercall is a request from the guest to the hypervisor. Here, the guest handler uses ARM64&rsquo;s <code>HVC</code> instruction with a reserved immediate value. The backend recognizes that value, examines the exception information, and reports a software breakpoint, hardware breakpoint, or completed step.</p>
+<p>After that translation, the common debugger code handles the stop. GDB does not need to know which backend produced it.</p>
+<p>Hardware breakpoints use the processor&rsquo;s address-matching registers rather than patching an instruction. They avoid changing code, but the number of available registers limits how many can be installed.</p>
+<h1 id="which-program-counter">Which program counter?</h1>
+<p>Exception forwarding introduces a less obvious problem.</p>
+<p>By the time the host sees the hypercall, the processor is executing the exception handler. Its current program counter points into that handler. That is not the instruction the user wanted to debug.</p>
+<p>The guest runtime executes at EL1, ARM&rsquo;s usual kernel privilege level. ARM64 preserves its exception return address in <code>ELR_EL1</code> and the saved processor state in <code>SPSR_EL1</code>. For a forwarded debug exception, the backend presents those saved values as the guest&rsquo;s PC and processor state.</p>
+<p>Register writes need the same treatment. If the user changes PC, the change must affect the saved return context. Updating only the handler&rsquo;s current PC would change the machinery used to deliver the stop.</p>
+<p>When execution resumes, the handler returns through <code>ERET</code>, which restores the interrupted execution context.</p>
+<p>There are therefore two useful views of the processor: the state needed to finish handling the exception, and the state the debugger presents to the user. The backend keeps them consistent.</p>
+<h1 id="stepping-is-not-adding-four">Stepping is not adding four</h1>
+<p>Fixed-width instructions make it tempting to implement stepping by placing a breakpoint four bytes after PC.</p>
+<p>That does not work for a branch, a call, or a return. The next executed instruction need not be the next instruction in memory.</p>
+<p>For an instruction-step request, Hyperlight enables hardware single-step. The processor determines the next execution point and raises the corresponding debug exception.</p>
+<p>Software breakpoint step-over is coordinated by GDB. GDB controls removing and reinserting the breakpoint around the original instruction. Hyperlight provides the breakpoint operations and hardware stepping, without a second instruction-prediction engine.</p>
+<p>Source-level stepping is another layer above this. GDB may need several instruction-level operations to reach the next source line.</p>
+<h1 id="what-the-user-sees">What the user sees</h1>
+<p>The intended experience is ordinary remote debugging. The host enables the <code>gdb</code> feature and configures a debug port for the sandbox.</p>
+<p>With an ARM64-capable GDB and the matching guest executable, a session looks like this:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-txt" data-lang="txt"><span class="line"><span class="cl">file guest.elf
+</span></span><span class="line"><span class="cl">target remote localhost:8080
+</span></span><span class="line"><span class="cl">info registers pc sp
+</span></span><span class="line"><span class="cl">x/8i $pc
+</span></span><span class="line"><span class="cl">break guest_function
+</span></span><span class="line"><span class="cl">continue
+</span></span><span class="line"><span class="cl">si
+</span></span></code></pre></div><p>The executable supplies symbols. The remote connection supplies the live machine state. The breakpoint name must exist in that executable, and source-level inspection depends on the debug information retained in the build.</p>
+<p>The ARM64 backends provide register and memory access, software breakpoints, two hardware breakpoint slots, and instruction stepping. Watchpoints are not advertised.</p>
+<p>Most of the work described above exists so these familiar commands have the expected meaning.</p>
+<h1 id="conclusion">Conclusion</h1>
+<p>A debugger needs a stable stopped-machine interface. GDB owns symbols and source-level interpretation. Hyperlight exposes registers, execution control, and stop reasons. Each backend translates those operations into its hypervisor&rsquo;s representation.</p>
+<p>On ARM64, the difficult part is not encoding <code>BRK</code>. It is preserving the interrupted context while an exception handler and hypervisor carry the event back to the host. Once the backend presents the correct PC and processor state, ordinary GDB commands retain their ordinary meaning.</p>
+<p><a href="/posts/arm64-debugging-memory/">Part 2</a> follows the other half of the interface: translating debugger memory requests and making a patched instruction visible to the guest processor.</p>
+
+</article>
+
+        </div><p class="footer text-center">Copyright (c) 2026 Andrew Au</p><script src="https://code.jquery.com/jquery-3.6.3.min.js" integrity="sha256-pvPw+upLPUjgMXY0G+8O0xUf+/Im1MZjXxxgOcBQBXU=" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true });</script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/google/code-prettify@master/loader/prettify.js"></script>
+<script src="/js/feather.min.js"></script>
+<script src="/index.js"></script>
+<script>
+
+  function getCookie(cname) {
+    let name = cname + "=";
+    let ca = document.cookie.split(';');
+    for (let i = 0; i < ca.length; i++) {
+      let c = ca[i];
+      while (c.charAt(0) == ' ') {
+        c = c.substring(1);
+      }
+      if (c.indexOf(name) == 0) {
+        return c.substring(name.length, c.length);
+      }
+    }
+    return "";
+  }
+
+  function setCookie(cname, cvalue, exdays) {
+    const d = new Date();
+    d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+    let expires = "expires=" + d.toUTCString();
+    document.cookie = cname + "=" + cvalue + ";" + expires + ";path=/";
+  }
+
+  function ensureIcon() {
+    if (document.body.classList.contains("dark-theme")) {
+      toggleDarkModeButton.innerHTML = '<i data-feather="sun"></i>';
+    } else {
+      toggleDarkModeButton.innerHTML = '<i data-feather="moon"></i>';
+    }
+    feather.replace();
+  }
+  function saveCookie() {
+    if (document.body.classList.contains("dark-theme")) {
+      setCookie("darkMode", "true", 365);
+    } else {
+      setCookie("darkMode", "false", 365);
+    }
+  }
+
+  function load(pre) {
+    link = pre.getAttribute("data-code-link");
+    const xhr = new XMLHttpRequest();
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        pre.className = "prettyprint";
+        pre.textContent = xhr.responseText;
+      }
+      prettyPrint();
+    };
+    xhr.open('GET', link);
+    xhr.send();
+  }
+
+  function levenshteinDistance(left, right) {
+    var previous = Array.from(
+      { length: right.length + 1 },
+      (_, index) => index
+    );
+
+    for (var leftIndex = 0; leftIndex < left.length; leftIndex++) {
+      var current = [leftIndex + 1];
+
+      for (var rightIndex = 0; rightIndex < right.length; rightIndex++) {
+        var replacementCost = left[leftIndex] === right[rightIndex] ? 0 : 1;
+        current.push(Math.min(
+          current[rightIndex] + 1,
+          previous[rightIndex + 1] + 1,
+          previous[rightIndex] + replacementCost
+        ));
+      }
+
+      previous = current;
+    }
+
+    return previous[right.length];
+  }
+
+  class BkTreeNode {
+    constructor(word) {
+      this.word = word;
+      this.children = new Map();
+    }
+  }
+
+  class BkTree {
+    constructor(words) {
+      this.root = null;
+
+      for (const word of words) {
+        this.insert(word);
+      }
+    }
+
+    insert(word) {
+      if (this.root === null) {
+        this.root = new BkTreeNode(word);
+        return;
+      }
+
+      var current = this.root;
+
+      while (true) {
+        var distance = levenshteinDistance(word, current.word);
+        var child = current.children.get(distance);
+
+        if (child === undefined) {
+          current.children.set(distance, new BkTreeNode(word));
+          return;
+        }
+
+        current = child;
+      }
+    }
+
+    query(word, maximumDistance) {
+      if (this.root === null) {
+        return [];
+      }
+
+      var results = [];
+      var pending = [this.root];
+
+      while (pending.length > 0) {
+        var node = pending.pop();
+        var distance = levenshteinDistance(word, node.word);
+
+        if (distance <= maximumDistance) {
+          results.push({ word: node.word, distance: distance });
+        }
+
+        var minimumChildDistance = distance - maximumDistance;
+        var maximumChildDistance = distance + maximumDistance;
+
+        for (const [childDistance, child] of node.children) {
+          if (
+            minimumChildDistance <= childDistance &&
+            childDistance <= maximumChildDistance
+          ) {
+            pending.push(child);
+          }
+        }
+      }
+
+      return results;
+    }
+  }
+
+  var correctionTree = null;
+
+  function correctQueryTerm(term) {
+    if (Object.prototype.hasOwnProperty.call(index.Terms, term)) {
+      return term;
+    }
+
+    if (correctionTree === null) {
+      correctionTree = new BkTree(Object.keys(index.Terms));
+    }
+
+    for (const maximumDistance of [1, 2]) {
+      var corrections = correctionTree.query(term, maximumDistance);
+
+      if (corrections.length > 0) {
+        corrections.sort((left, right) =>
+          left.distance - right.distance ||
+          index.Terms[right.word].length - index.Terms[left.word].length ||
+          left.word.localeCompare(right.word)
+        );
+        return corrections[0].word;
+      }
+    }
+
+    return null;
+  }
+
+  function onSearchButtonClicked(e) {
+    e.preventDefault();
+    const query = $("#queryTextField").val().trim();
+    const terms = query.toLowerCase().match(/\p{L}+/gu) || [];
+    const queryTermFrequencies = Object.create(null);
+    const correctedTerms = [];
+    const droppedTerms = [];
+
+    for (const term of terms) {
+      const correctedTerm = correctQueryTerm(term);
+
+      if (correctedTerm === null) {
+        droppedTerms.push(term);
+        continue;
+      }
+
+      if (correctedTerm !== term) {
+        correctedTerms.push({ original: term, corrected: correctedTerm });
+      }
+
+      queryTermFrequencies[correctedTerm] =
+        (queryTermFrequencies[correctedTerm] || 0) + 1;
+    }
+
+    const documentNumerators = Object.create(null);
+    let queryLengthSquared = 0;
+
+    for (const [term, queryFrequency] of Object.entries(queryTermFrequencies)) {
+      if (!Object.prototype.hasOwnProperty.call(index.Terms, term)) {
+        continue;
+      }
+
+      queryLengthSquared += queryFrequency * queryFrequency;
+      const postings = index.Terms[term];
+
+      for (let postingIndex = 0; postingIndex < postings.length; postingIndex += 2) {
+        const documentId = postings[postingIndex];
+        const documentFrequency = postings[postingIndex + 1];
+        const contribution = documentFrequency * queryFrequency;
+
+        if (Object.prototype.hasOwnProperty.call(documentNumerators, documentId)) {
+          documentNumerators[documentId] += contribution;
+        } else {
+          documentNumerators[documentId] = contribution;
+        }
+      }
+    }
+
+    const queryLength = Math.sqrt(queryLengthSquared);
+    const results = Object.entries(documentNumerators)
+      .map(([documentId, numerator]) => {
+        const documentLength = Math.sqrt(index.DocumentLength[documentId]);
+        return {
+          documentId,
+          score: numerator / documentLength / queryLength
+        };
+      })
+      .sort((left, right) =>
+        right.score - left.score ||
+        index.Titles[left.documentId].localeCompare(index.Titles[right.documentId])
+      );
+
+    $("#content").empty();
+
+    if (correctedTerms.length > 0) {
+      $("#content").append($("<p>").text(
+        "Corrected: " + correctedTerms
+          .map(term => `${term.original} → ${term.corrected}`)
+          .join(", ")
+      ));
+    }
+
+    if (droppedTerms.length > 0) {
+      $("#content").append($("<p>").text(
+        "Ignored unknown terms: " + droppedTerms.join(", ")
+      ));
+    }
+
+    if (results.length === 0) {
+      $("#content").append($("<p>").text("No matching posts found."));
+      return;
+    }
+
+    for (const result of results) {
+      const documentId = result.documentId;
+      $("#content").append($('<a>', {
+        href: index.Documents[documentId].replace("../../content","").replace(".md",""),
+        text: index.Titles[documentId]
+      }));
+      $("#content").append($('<br>'));
+    }
+  }
+
+  $(document).ready(function () {
+    var darkMode = getCookie("darkMode");
+    if (darkMode == "true") {
+      document.body.classList.add("dark-theme");
+      document.body.classList.remove("light-theme");
+    }
+    ensureIcon();
+
+    $("#toggleDarkModeButton").click(function (e) {
+      e.preventDefault();
+      document.body.classList.toggle("dark-theme");
+      document.body.classList.toggle("light-theme");
+      saveCookie();
+      ensureIcon();
+    });
+
+    $("#searchButton").click(onSearchButtonClicked);
+    $("#queryTextField").keydown(function (e) {
+      if (e.key === "Enter") {
+        onSearchButtonClicked(e);
+      }
+    });
+
+    var pres = document.getElementsByTagName("pre");
+    for (var i = 0; i < pres.length; ++i) {
+      var pre = pres[i];
+      if (pre.classList.contains("pretty-github-code")) {
+        load(pre);
+      }
+    }
+  });
+
+  $(window).on("load", function () {
+    $("body").show();
+  });
+</script></body>
+</html>

@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" type="text/css" href="/css/bootstrap.min.css">
+    <link rel="stylesheet" type="text/css" href="/css/style.css?v=20260828">
+    <link rel="stylesheet" type="text/css" href="/css/syntax.css">
+    
+    
+    <title>My Blog | Hyperlight on ARM64: A VM for a Function Call</title>
+
+
+</head><body class="light-theme"><div id="nav-border" class="container">
+    <nav id="nav" class="nav justify-content-center">
+        
+        <a class="nav-link" href="/">
+        
+        
+        <i data-feather="home"></i> 
+        
+        
+        Home
+        </a>
+        
+        <a class="nav-link" href="/tags/">
+        
+        
+        <i data-feather="tag"></i> 
+        
+        
+        Tags
+        </a>
+        
+        <a class="nav-link" href="#" id="toggleDarkModeButton"><i data-feather="sun"></i></a>
+        <span style="padding:5px"><input type="text" id="queryTextField"></span><a class="nav-link" href="#" id="searchButton"><i data-feather="search"></i></a>
+    </nav>
+</div><div id="content" style="margin:20px">
+<h1>Hyperlight on ARM64: A VM for a Function Call</h1>
+
+
+<i data-feather="calendar"></i>
+<time datetime="2026-11-23">Nov 23, 2026</time>
+
+<br><br>
+<article class="post-content">
+<p>Loading a native plugin gives it access to the application&rsquo;s process. A bad pointer can corrupt application memory. A malicious plugin can use the application&rsquo;s permissions.</p>
+<p><a href="https://github.com/hyperlight-dev/hyperlight">Hyperlight</a> offers another arrangement: run the code inside a small virtual machine and call its functions across that boundary.</p>
+<p>My contributions add ARM64 backends for Windows Hypervisor Platform (WHP) and the Linux Microsoft Hypervisor interface (MSHV). To understand what these backends provide, it helps to start with what belongs inside the VM.</p>
+<h2 id="how-small-can-a-virtual-machine-be">How small can a virtual machine be?</h2>
+<p>A conventional VM usually contains an operating system, virtual disks, and network devices. Applications run on top of that guest OS.</p>
+<p>A microVM reduces the virtual hardware to suit a smaller workload. It can still run an operating system. Hyperlight takes the idea further: its normal guest contains application code and a small runtime, without a guest OS kernel.</p>
+<p>The guest gets one virtual CPU and memory. It has no general-purpose filesystem or network device.</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Host process
+</span></span><span class="line"><span class="cl">  Application
+</span></span><span class="line"><span class="cl">  Hyperlight library
+</span></span><span class="line"><span class="cl">        |
+</span></span><span class="line"><span class="cl">        | Hypervisor API
+</span></span><span class="line"><span class="cl">        v
+</span></span><span class="line"><span class="cl">MicroVM
+</span></span><span class="line"><span class="cl">  One virtual CPU
+</span></span><span class="line"><span class="cl">  Guest memory
+</span></span><span class="line"><span class="cl">  Guest runtime and application code
+</span></span></code></pre></div><p>The hypervisor controls which memory the guest can access. The host supplies the backing pages, but a guest pointer does not grant access to an arbitrary address in the host process.</p>
+<p>Hyperlight is the virtual machine monitor, or VMM. It loads the guest, configures the virtual CPU, and handles requests from the VM. The hypervisor provides the hardware isolation.</p>
+<p>This is native execution. An ARM64 guest runs ARM64 instructions on an ARM64 processor.</p>
+<h2 id="a-function-call-across-a-machine-boundary">A function call across a machine boundary</h2>
+<p>An application embeds Hyperlight as a library, supplies a guest binary, and calls exported guest functions. Guests are purpose-built using the Hyperlight Rust or C libraries.</p>
+<p>The API resembles a function call, but the arguments and result cross a machine boundary. Hyperlight transfers the arguments, enters the VM, and lets the guest execute.</p>
+<p>When the guest needs a host service, it calls a function explicitly exposed by the host. That might be a configuration lookup or a logging operation. The host decides which capabilities are available.</p>
+<p>This is an important part of the security model. Exposing a function that reads any file the guest names grants that capability. Hardware isolation does not make an overly powerful host interface safe.</p>
+<p>Guest state can persist across calls. Snapshots and restore let the application reuse a sandbox while returning its memory to a chosen state.</p>
+<p>The design suits work that needs a CPU, memory, and a narrow host interface, rather than an entire guest OS.</p>
+<h2 id="arm64-is-not-a-single-platform">ARM64 is not a single platform</h2>
+<p>The processor architecture defines instructions, registers, and page tables. The host platform defines the API through which an application controls a VM.</p>
+<p>Hyperlight therefore needs separate backends:</p>
+<table>
+<thead>
+<tr>
+<th>ARM64 host</th>
+<th>Hypervisor interface</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Windows</td>
+<td><a href="https://github.com/hyperlight-dev/hyperlight/pull/1638">WHP backend</a>, my contribution</td>
+</tr>
+<tr>
+<td>Linux using the Microsoft hypervisor</td>
+<td><a href="https://github.com/hyperlight-dev/hyperlight/pull/1626">MSHV backend</a>, my contribution</td>
+</tr>
+<tr>
+<td>Linux using KVM</td>
+<td>Existing KVM support</td>
+</tr>
+<tr>
+<td>macOS</td>
+<td>Existing Hypervisor.framework support</td>
+</tr>
+</tbody>
+</table>
+<p>WHP and MSHV are different interfaces to the Microsoft hypervisor. KVM is Linux&rsquo;s own virtualization interface. Supporting ARM64 instructions alone does not make these APIs interchangeable.</p>
+<p>Each backend provides the same basic operations: create a VM, map memory, access registers, run the virtual CPU, and interpret why it stopped.</p>
+<p>That last operation is called a VM exit. It returns control to the host when something needs the VMM&rsquo;s attention, such as an I/O request or an invalid memory access.</p>
+<h2 id="entering-the-vm-means-supplying-cpu-state">Entering the VM means supplying CPU state</h2>
+<p>An ordinary function call runs in the caller&rsquo;s execution environment. Entering a VM requires a separate environment: memory mappings, page tables, a stack, and register values.</p>
+<p>For the first ARM64 guest entry, Hyperlight supplies:</p>
+<table>
+<thead>
+<tr>
+<th>Register</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PC</code></td>
+<td>Guest runtime entry point</td>
+</tr>
+<tr>
+<td><code>SP</code></td>
+<td>Initial stack pointer</td>
+</tr>
+<tr>
+<td><code>TTBR0_EL1</code></td>
+<td>Guest page-table root</td>
+</tr>
+<tr>
+<td><code>X0</code></td>
+<td>Random seed</td>
+</tr>
+<tr>
+<td><code>X1</code></td>
+<td>Host page size</td>
+</tr>
+<tr>
+<td><code>X2</code></td>
+<td>Guest log filter</td>
+</tr>
+</tbody>
+</table>
+<p>The runtime starts at guest exception level EL1. An operating system kernel normally runs at this level. Here, the small guest runtime occupies that role, with control over its own page tables and exception handling. EL1 inside the VM grants no privilege over the host kernel.</p>
+<p>The CPU also needs to know how to interpret those page tables. <code>TCR_EL1</code> selects the address-space and page-size configuration. <code>MAIR_EL1</code> defines memory attributes. <code>SCTLR_EL1</code> enables address translation and caches. A valid entry address is useful only when these settings agree with the guest&rsquo;s memory layout.</p>
+<p>Hyperlight represents CPU state independently of the backend. WHP and MSHV each translate that state into their own register identifiers and API representations. This includes floating-point and vector registers as well as the integer registers in the table.</p>
+<p>On Windows, the host calls <a href="https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvrunvirtualprocessor"><code>WHvRunVirtualProcessor</code></a>. With MSHV, it issues the <code>MSHV_RUN_VP</code> ioctl through the virtual CPU&rsquo;s file descriptor. The call returns when guest execution produces a VM exit.</p>
+<p>The first run initializes the guest runtime and reports its dispatcher address to the host. Later calls start at that dispatcher, which reads the requested function and arguments from shared memory. Those arguments are separate from the startup values in <code>X0</code> through <code>X2</code>.</p>
+<h2 id="two-translations-make-the-memory-boundary">Two translations make the memory boundary</h2>
+<p>A guest pointer passes through two address translations:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Guest virtual address
+</span></span><span class="line"><span class="cl">          |
+</span></span><span class="line"><span class="cl">          | Guest page tables
+</span></span><span class="line"><span class="cl">          v
+</span></span><span class="line"><span class="cl">Guest physical address
+</span></span><span class="line"><span class="cl">          |
+</span></span><span class="line"><span class="cl">          | Hypervisor-controlled mappings
+</span></span><span class="line"><span class="cl">          v
+</span></span><span class="line"><span class="cl">Host backing memory
+</span></span></code></pre></div><p>The first translation gives the guest its own virtual address space. The second determines which memory that guest can actually reach.</p>
+<p>The backend registers regions with the hypervisor: a guest physical address range, its host backing memory, and access permissions. This lets guest instructions operate directly on the supplied pages without copying memory through the VMM on every access.</p>
+<p>Suppose the guest changes its page tables to point at a different physical address. That address is still a <em>guest</em> physical address. It must pass through the hypervisor&rsquo;s mappings. It does not become an address in the host process.</p>
+<p>This distinction explains why a runtime can execute at guest EL1 without owning the machine. The guest controls its inner translation. The host controls the outer boundary.</p>
+<h2 id="a-guest-without-hardware-interrupts">A guest without hardware interrupts</h2>
+<p>Hyperlight&rsquo;s normal Rust and C guest runtime does not support handling asynchronous hardware interrupts. Guest code runs functions, not an operating system&rsquo;s interrupt-driven device stack. A host keypress or device interrupt is not forwarded into the guest.</p>
+<p>On ARM64, the runtime enters with IRQ and FIQ interrupts masked. Host services are explicit calls through the MMIO mechanism below. An intercepted write returns control to the host VMM, rather than invoking a guest interrupt handler.</p>
+<p>Synchronous exceptions, such as a guest page fault, are separate. Masking IRQ and FIQ does not suppress faults caused by the guest&rsquo;s own instructions.</p>
+<h2 id="getting-out-through-an-mmio-doorbell">Getting out through an MMIO doorbell</h2>
+<p>x86 has a separate I/O-port address space. A guest can execute an <code>out</code> instruction, which the hypervisor can intercept.</p>
+<p>Hyperlight&rsquo;s ARM64 runtime uses memory-mapped I/O, or MMIO. The guest&rsquo;s page tables map a designated virtual I/O page to a reserved guest physical range. That physical range has no ordinary RAM backing in the hypervisor&rsquo;s mappings, so an access returns control to the host.</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">Guest virtual address
+</span></span><span class="line"><span class="cl">          |
+</span></span><span class="line"><span class="cl">          | Guest page tables
+</span></span><span class="line"><span class="cl">          v
+</span></span><span class="line"><span class="cl">Reserved guest physical I/O address
+</span></span><span class="line"><span class="cl">          |
+</span></span><span class="line"><span class="cl">          | Hypervisor intercept
+</span></span><span class="line"><span class="cl">          v
+</span></span><span class="line"><span class="cl">Host receives a memory-access exit
+</span></span></code></pre></div><p>The guest virtual mapping is valid. The missing RAM backing at the hypervisor level is intentional. An absent guest page-table mapping would instead cause a guest page fault.</p>
+<p>Each logical I/O operation occupies an eight-byte slot in the page. The backend identifies the operation from the intercepted guest physical address:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">operation = (access_address - io_page_address) / 8
+</span></span></code></pre></div><p>For a host-function request, the larger request data lives in a shared-memory queue. The intercepted write acts as a doorbell telling the host to read that queue. Other operations carry a small payload in the write itself.</p>
+<h3 id="the-syndrome-describes-the-memory-operation">The syndrome describes the memory operation</h3>
+<p>Consider the guest&rsquo;s debug-print operation. The I/O address says &ldquo;print a character.&rdquo; The value written there says which character to print.</p>
+<p>The host needs that value, but there is no RAM cell at the intercepted address from which to read it. It must recover the value from the guest CPU. Which register supplied it, and how many bytes did the instruction write?</p>
+<p>ARM provides an exception <em>syndrome</em>: encoded information about the operation that caused the exception. The hypervisor includes syndrome information in the memory-access exit. For a suitable store, the relevant fields are:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Bits</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ISV</code></td>
+<td>24</td>
+<td>Instruction syndrome is valid</td>
+</tr>
+<tr>
+<td><code>WnR</code></td>
+<td>6</td>
+<td>The access is a write</td>
+</tr>
+<tr>
+<td><code>SRT</code></td>
+<td>20:16</td>
+<td>Source register number</td>
+</tr>
+<tr>
+<td><code>SAS</code></td>
+<td>23:22</td>
+<td>Access size: 1, 2, 4, or 8 bytes</td>
+</tr>
+</tbody>
+</table>
+<p>The register and size fields are usable only when <code>ISV</code> is set. These fields are documented in Arm&rsquo;s <a href="https://support.arm.com/documentation/ddi0601/2020-12/AArch64-Registers/ESR-EL2--Exception-Syndrome-Register--EL2-">exception syndrome register description</a>.</p>
+<p>For example, suppose the guest executes:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-asm" data-lang="asm"><span class="line"><span class="cl"><span class="nf">str</span> <span class="no">x8</span><span class="p">,</span> <span class="p">[</span><span class="no">x9</span><span class="p">]</span>
+</span></span></code></pre></div><p>Here <code>X9</code> points to the debug-print slot, and <code>X8</code> contains the character value. A syndrome such as <code>0x93c88047</code> identifies an eight-byte write from register 8. The backend extracts the fields with:</p>
+<div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">source_register = (syndrome &gt;&gt; 16) &amp; 0x1f
+</span></span><span class="line"><span class="cl">access_size = 1 &lt;&lt; ((syndrome &gt;&gt; 22) &amp; 0x3)
+</span></span></code></pre></div><p>The backend reads <code>X8</code> through the hypervisor API and supplies the written bytes to Hyperlight&rsquo;s request handler. The compiler can choose a different source register, so the backend must decode it rather than assume <code>X8</code>. A source register number of 31 denotes the zero register for this store, so the value is zero.</p>
+<p>The address identifies the operation. The syndrome identifies the data transfer. Together, they let the backend handle the write without a general ARM instruction decoder.</p>
+<p>For queue notifications, the handler ignores the written value and reads shared memory. The register value matters for operations such as debug printing and abort reporting, where the write carries data.</p>
+<h3 id="resume-the-guest-or-finish-the-call">Resume the guest, or finish the call?</h3>
+<p>For a host-service request, Hyperlight handles the request and enters the VM again. The backend advances <code>PC</code> by the instruction length reported in the exit. For the four-byte <code>STR</code> above, the guest resumes at <code>PC + 4</code>.</p>
+<p>Without that advancement, the symptom is a loop: the same instruction accesses the same I/O address, exits again, and never reaches the next instruction.</p>
+<p>Completing a guest function uses a different logical operation on the same I/O page. The dispatcher publishes the function result in shared memory and writes to the completion slot. The backend translates that access into <code>VmExit::Halt</code>, which ends Hyperlight&rsquo;s execution loop and returns control to the caller.</p>
+<p>This completion signal is an MMIO store, not an ARM halt instruction. It also does not destroy the VM. The host can prepare another request and restart execution at the dispatcher.</p>
+<p>An access outside the designated I/O range follows the memory-fault path rather than becoming a host request. Both a doorbell and a bad pointer can produce a memory-access exit. The backend&rsquo;s address and access-type checks distinguish them.</p>
+<h2 id="what-the-arm64-backends-make-possible">What the ARM64 backends make possible</h2>
+<p>The WHP and MSHV backends extend Hyperlight&rsquo;s function-oriented isolation model to Windows ARM64 and Linux ARM64 environments using the Microsoft hypervisor.</p>
+<p>The application keeps the same basic model: supply a guest, expose selected host functions, and call into an isolated machine. The backend handles the platform&rsquo;s register layouts, memory mappings, and exit mechanism.</p>
+<p>That is the useful abstraction. The application works with functions and sandboxes. Underneath, the processor and hypervisor enforce the machine boundary.</p>
+
+</article>
+
+        </div><p class="footer text-center">Copyright (c) 2026 Andrew Au</p><script src="https://code.jquery.com/jquery-3.6.3.min.js" integrity="sha256-pvPw+upLPUjgMXY0G+8O0xUf+/Im1MZjXxxgOcBQBXU=" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true });</script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/google/code-prettify@master/loader/prettify.js"></script>
+<script src="/js/feather.min.js"></script>
+<script src="/index.js"></script>
+<script>
+
+  function getCookie(cname) {
+    let name = cname + "=";
+    let ca = document.cookie.split(';');
+    for (let i = 0; i < ca.length; i++) {
+      let c = ca[i];
+      while (c.charAt(0) == ' ') {
+        c = c.substring(1);
+      }
+      if (c.indexOf(name) == 0) {
+        return c.substring(name.length, c.length);
+      }
+    }
+    return "";
+  }
+
+  function setCookie(cname, cvalue, exdays) {
+    const d = new Date();
+    d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+    let expires = "expires=" + d.toUTCString();
+    document.cookie = cname + "=" + cvalue + ";" + expires + ";path=/";
+  }
+
+  function ensureIcon() {
+    if (document.body.classList.contains("dark-theme")) {
+      toggleDarkModeButton.innerHTML = '<i data-feather="sun"></i>';
+    } else {
+      toggleDarkModeButton.innerHTML = '<i data-feather="moon"></i>';
+    }
+    feather.replace();
+  }
+  function saveCookie() {
+    if (document.body.classList.contains("dark-theme")) {
+      setCookie("darkMode", "true", 365);
+    } else {
+      setCookie("darkMode", "false", 365);
+    }
+  }
+
+  function load(pre) {
+    link = pre.getAttribute("data-code-link");
+    const xhr = new XMLHttpRequest();
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        pre.className = "prettyprint";
+        pre.textContent = xhr.responseText;
+      }
+      prettyPrint();
+    };
+    xhr.open('GET', link);
+    xhr.send();
+  }
+
+  function levenshteinDistance(left, right) {
+    var previous = Array.from(
+      { length: right.length + 1 },
+      (_, index) => index
+    );
+
+    for (var leftIndex = 0; leftIndex < left.length; leftIndex++) {
+      var current = [leftIndex + 1];
+
+      for (var rightIndex = 0; rightIndex < right.length; rightIndex++) {
+        var replacementCost = left[leftIndex] === right[rightIndex] ? 0 : 1;
+        current.push(Math.min(
+          current[rightIndex] + 1,
+          previous[rightIndex + 1] + 1,
+          previous[rightIndex] + replacementCost
+        ));
+      }
+
+      previous = current;
+    }
+
+    return previous[right.length];
+  }
+
+  class BkTreeNode {
+    constructor(word) {
+      this.word = word;
+      this.children = new Map();
+    }
+  }
+
+  class BkTree {
+    constructor(words) {
+      this.root = null;
+
+      for (const word of words) {
+        this.insert(word);
+      }
+    }
+
+    insert(word) {
+      if (this.root === null) {
+        this.root = new BkTreeNode(word);
+        return;
+      }
+
+      var current = this.root;
+
+      while (true) {
+        var distance = levenshteinDistance(word, current.word);
+        var child = current.children.get(distance);
+
+        if (child === undefined) {
+          current.children.set(distance, new BkTreeNode(word));
+          return;
+        }
+
+        current = child;
+      }
+    }
+
+    query(word, maximumDistance) {
+      if (this.root === null) {
+        return [];
+      }
+
+      var results = [];
+      var pending = [this.root];
+
+      while (pending.length > 0) {
+        var node = pending.pop();
+        var distance = levenshteinDistance(word, node.word);
+
+        if (distance <= maximumDistance) {
+          results.push({ word: node.word, distance: distance });
+        }
+
+        var minimumChildDistance = distance - maximumDistance;
+        var maximumChildDistance = distance + maximumDistance;
+
+        for (const [childDistance, child] of node.children) {
+          if (
+            minimumChildDistance <= childDistance &&
+            childDistance <= maximumChildDistance
+          ) {
+            pending.push(child);
+          }
+        }
+      }
+
+      return results;
+    }
+  }
+
+  var correctionTree = null;
+
+  function correctQueryTerm(term) {
+    if (Object.prototype.hasOwnProperty.call(index.Terms, term)) {
+      return term;
+    }
+
+    if (correctionTree === null) {
+      correctionTree = new BkTree(Object.keys(index.Terms));
+    }
+
+    for (const maximumDistance of [1, 2]) {
+      var corrections = correctionTree.query(term, maximumDistance);
+
+      if (corrections.length > 0) {
+        corrections.sort((left, right) =>
+          left.distance - right.distance ||
+          index.Terms[right.word].length - index.Terms[left.word].length ||
+          left.word.localeCompare(right.word)
+        );
+        return corrections[0].word;
+      }
+    }
+
+    return null;
+  }
+
+  function onSearchButtonClicked(e) {
+    e.preventDefault();
+    const query = $("#queryTextField").val().trim();
+    const terms = query.toLowerCase().match(/\p{L}+/gu) || [];
+    const queryTermFrequencies = Object.create(null);
+    const correctedTerms = [];
+    const droppedTerms = [];
+
+    for (const term of terms) {
+      const correctedTerm = correctQueryTerm(term);
+
+      if (correctedTerm === null) {
+        droppedTerms.push(term);
+        continue;
+      }
+
+      if (correctedTerm !== term) {
+        correctedTerms.push({ original: term, corrected: correctedTerm });
+      }
+
+      queryTermFrequencies[correctedTerm] =
+        (queryTermFrequencies[correctedTerm] || 0) + 1;
+    }
+
+    const documentNumerators = Object.create(null);
+    let queryLengthSquared = 0;
+
+    for (const [term, queryFrequency] of Object.entries(queryTermFrequencies)) {
+      if (!Object.prototype.hasOwnProperty.call(index.Terms, term)) {
+        continue;
+      }
+
+      queryLengthSquared += queryFrequency * queryFrequency;
+      const postings = index.Terms[term];
+
+      for (let postingIndex = 0; postingIndex < postings.length; postingIndex += 2) {
+        const documentId = postings[postingIndex];
+        const documentFrequency = postings[postingIndex + 1];
+        const contribution = documentFrequency * queryFrequency;
+
+        if (Object.prototype.hasOwnProperty.call(documentNumerators, documentId)) {
+          documentNumerators[documentId] += contribution;
+        } else {
+          documentNumerators[documentId] = contribution;
+        }
+      }
+    }
+
+    const queryLength = Math.sqrt(queryLengthSquared);
+    const results = Object.entries(documentNumerators)
+      .map(([documentId, numerator]) => {
+        const documentLength = Math.sqrt(index.DocumentLength[documentId]);
+        return {
+          documentId,
+          score: numerator / documentLength / queryLength
+        };
+      })
+      .sort((left, right) =>
+        right.score - left.score ||
+        index.Titles[left.documentId].localeCompare(index.Titles[right.documentId])
+      );
+
+    $("#content").empty();
+
+    if (correctedTerms.length > 0) {
+      $("#content").append($("<p>").text(
+        "Corrected: " + correctedTerms
+          .map(term => `${term.original} → ${term.corrected}`)
+          .join(", ")
+      ));
+    }
+
+    if (droppedTerms.length > 0) {
+      $("#content").append($("<p>").text(
+        "Ignored unknown terms: " + droppedTerms.join(", ")
+      ));
+    }
+
+    if (results.length === 0) {
+      $("#content").append($("<p>").text("No matching posts found."));
+      return;
+    }
+
+    for (const result of results) {
+      const documentId = result.documentId;
+      $("#content").append($('<a>', {
+        href: index.Documents[documentId].replace("../../content","").replace(".md",""),
+        text: index.Titles[documentId]
+      }));
+      $("#content").append($('<br>'));
+    }
+  }
+
+  $(document).ready(function () {
+    var darkMode = getCookie("darkMode");
+    if (darkMode == "true") {
+      document.body.classList.add("dark-theme");
+      document.body.classList.remove("light-theme");
+    }
+    ensureIcon();
+
+    $("#toggleDarkModeButton").click(function (e) {
+      e.preventDefault();
+      document.body.classList.toggle("dark-theme");
+      document.body.classList.toggle("light-theme");
+      saveCookie();
+      ensureIcon();
+    });
+
+    $("#searchButton").click(onSearchButtonClicked);
+    $("#queryTextField").keydown(function (e) {
+      if (e.key === "Enter") {
+        onSearchButtonClicked(e);
+      }
+    });
+
+    var pres = document.getElementsByTagName("pre");
+    for (var i = 0; i < pres.length; ++i) {
+      var pre = pres[i];
+      if (pre.classList.contains("pretty-github-code")) {
+        load(pre);
+      }
+    }
+  });
+
+  $(window).on("load", function () {
+    $("body").show();
+  });
+</script></body>
+</html>
